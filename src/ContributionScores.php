@@ -15,7 +15,7 @@ use MediaWiki\MediaWikiServices;
  * @author Tim Laqua <t.laqua@gmail.com>
  */
 class ContributionScores extends IncludableSpecialPage {
-	const CONTRIBUTIONSCORES_MAXINCLUDELIMIT = 50;
+	const CONTRIBUTIONSCORES_MAXINCLUDELIMIT = 2000;
 
 	public function __construct() {
 		parent::__construct( 'ContributionScores' );
@@ -40,17 +40,7 @@ class ContributionScores extends IncludableSpecialPage {
 			$revVar = $wgContribScoreUseRoughEditCount ? 'user_editcount' : 'COUNT(rev_id)';
 
 			$revWhere = ActorMigration::newMigration()->getWhere( $dbr, 'rev_user', $user );
-			if ( $metric == 'score' ) {
-				$row = $dbr->selectRow(
-					[ 'revision' ] + $revWhere['tables'],
-					[ 'wiki_rank' => "COUNT(DISTINCT rev_page)+SQRT($revVar-COUNT(DISTINCT rev_page))*2" ],
-					$revWhere['conds'],
-					__METHOD__,
-					[],
-					$revWhere['joins']
-				);
-				$output = $wgLang->formatNum( round( $row->wiki_rank, 0 ) );
-			} elseif ( $metric == 'changes' ) {
+			if ( $metric == 'score' ||$metric == 'changes' ) {
 				$row = $dbr->selectRow(
 					[ 'revision' ] + $revWhere['tables'],
 					[ 'rev_count' => $revVar ],
@@ -76,7 +66,7 @@ class ContributionScores extends IncludableSpecialPage {
 		} else {
 			$output = wfMessage( 'contributionscores-invalidusername' )->text();
 		}
-		return $parser->insertStripItem( $output, $parser->getStripState() );
+		return $parser->insertStripItem( $output, $parser->mStripState );
 	}
 
 	/**
@@ -167,11 +157,16 @@ class ContributionScores extends IncludableSpecialPage {
 			$revQuery['joins']
 		);
 
-		$sqlMostPagesOrRevs = $dbr->unionQueries( [ $sqlMostPages, $sqlMostRevs ], false );
+				// Combine with revision queries
+		$sqlCombined = $dbr->unionQueries(
+			[ $sqlMostPages, $sqlMostRevs ],
+			false
+		);
+
 		$res = $dbr->select(
 			[
 				'u' => 'user',
-				's' => new Wikimedia\Rdbms\Subquery( $sqlMostPagesOrRevs ),
+				's' => new Wikimedia\Rdbms\Subquery( $sqlCombined ),
 			],
 			[
 				'user_id',
@@ -179,24 +174,83 @@ class ContributionScores extends IncludableSpecialPage {
 				'user_real_name',
 				'page_count',
 				'rev_count',
-				'wiki_rank' => 'page_count+SQRT(rev_count-page_count)*2',
 			],
 			[],
 			__METHOD__,
 			[
-				'ORDER BY' => 'wiki_rank DESC',
+				'ORDER BY' => 'rev_count DESC',
 				'GROUP BY' => 'user_name',
 				'LIMIT' => $limit,
 			],
 			[
 				's' => [
 					'JOIN',
-					'user_id=rev_user'
+					'user_id = rev_user'
 				]
 			]
 		);
+
 		$ret = iterator_to_array( $res );
-		return $ret;
+
+		$flowWhere = [];
+		if ( $days > 0 ) {
+			$date = time() - ( 60 * 60 * 24 * $days );
+			$date = $date * 1000;
+			$date = $date << 2;
+			$date = dechex($date);
+			$date = $date."00000000";
+			//$date = str_pad($date, 22, "0"). No working because of unicode ?
+			//$msTimestamp = hexdec( substr( $hex, 0, 12 ) ) >> 2;
+			//return intval( $msTimestamp / 1000 );
+			$flowWhere[] = 'flow_revision.rev_id > 0x' . $date;
+		}
+
+		if ( $wgContribScoreIgnoreBlockedUsers ) {
+			$flowWhere[] = "rev_user_id NOT IN " .
+				$dbr->buildSelectSubquery( 'ipblocks', 'ipb_user', 'ipb_user <> 0', __METHOD__ );
+		}
+
+		if ( $wgContribScoreIgnoreBots ) {
+			$flowWhere[] = "rev_user_id NOT IN " .
+				$dbr->buildSelectSubquery( 'user_groups', 'ug_user', [
+					'ug_group' => 'bot',
+					'ug_expiry IS NULL OR ug_expiry >= ' . $dbr->addQuotes( $dbr->timestamp() )
+				], __METHOD__ );
+		}
+
+		// Generate SQL for flow_revision
+		// This query could be merged with the above query for pages but I can't get it to work.
+		$flow_ret = iterator_to_array($dbr->query($dbr->selectSQLText(
+			[ 'flow_revision',  "actor_rev_user" => "actor"],
+			[ 'rev_user'   => $revUser, 'flow_rev_count' => 'COUNT(rev_id)' ],
+			$flowWhere,
+			__METHOD__,
+			[ 'GROUP BY' => 'rev_user', "ORDER BY" => 'flow_rev_count DESC' ],
+			['actor_rev_user' => ["JOIN", "actor_rev_user.actor_user = rev_user_id"] ]
+		)));		
+
+		$formattedResult = [];
+
+		// Merge everything together.
+		foreach($ret as $r) { $formattedResult[$r->user_id] = $r; }
+		foreach($flow_ret as $r ) { // Integrate flow modifications in the result.
+			if(!isset($formattedResult[$r->rev_user])) {
+				$user = \User::newFromId($r->rev_user);
+				$entry =  [
+					'user_name' => $user->getName(),
+					'user_real_name' => $user->getRealName(),
+					'user_id' => $r->rev_user,
+					'rev_count' => 0,
+					'page_count' => 0
+				];
+				$formattedResult[$r->rev_user] = (object)$entry;
+			}
+			$formattedResult[$r->rev_user]->flow_rev_count = $r->flow_rev_count; 
+		}
+		foreach($formattedResult as $r) { if(!isset($r->flow_rev_count)) { $r->flow_rev_count = 0; } } // For those that be only modified pages and not discussions.
+		usort($formattedResult, function($a, $b) { return $a->rev_count + $a->flow_rev_count > $b->rev_count + $b->flow_rev_count ? -1 : 1; }); // Sort according to revs and flow.
+
+		return $formattedResult;
 	}
 
 	/// Generates a "Contribution Scores" table for a given LIMIT and date range
@@ -220,10 +274,11 @@ class ContributionScores extends IncludableSpecialPage {
 		$output = "<table class=\"wikitable contributionscores plainlinks{$sortable}\" >\n" .
 			"<tr class='header'>\n" .
 			Html::element( 'th', [], $this->msg( 'contributionscores-rank' )->text() ) .
-			Html::element( 'th', [], $this->msg( 'contributionscores-score' )->text() ) .
-			Html::element( 'th', [], $this->msg( 'contributionscores-pages' )->text() ) .
 			Html::element( 'th', [], $this->msg( 'contributionscores-changes' )->text() ) .
+			Html::element( 'th', [], $this->msg( 'contributionscores-flow-changes' )->text() ) .
+			Html::element( 'th', [], $this->msg( 'contributionscores-pages' )->text() ) .
 			Html::element( 'th', [], $this->msg( 'contributionscores-username' )->text() );
+
 
 		$cache = MediaWikiServices::getInstance()->getMainWANObjectCache();
 		$data = $cache->getWithSetCallback(
@@ -264,11 +319,11 @@ class ContributionScores extends IncludableSpecialPage {
 				"<td class='content' style='padding-right:10px;text-align:right;'>" .
 				$lang->formatNum( $user_rank ) .
 				"\n</td><td class='content' style='padding-right:10px;text-align:right;'>" .
-				$lang->formatNum( round( $row->wiki_rank, 0 ) ) .
+				$lang->formatNum( round( $row->rev_count, 0 ) ) .
+				"\n</td><td class='content' style='padding-right:10px;text-align:right;'>" .
+				$lang->formatNum( round( $row->flow_rev_count, 0 ) ) .
 				"\n</td><td class='content' style='padding-right:10px;text-align:right;'>" .
 				$lang->formatNum( $row->page_count ) .
-				"\n</td><td class='content' style='padding-right:10px;text-align:right;'>" .
-				$lang->formatNum( $row->rev_count ) .
 				"\n</td><td class='content'>" .
 				$userLink;
 
@@ -419,3 +474,4 @@ class ContributionScores extends IncludableSpecialPage {
 		return 'wiki';
 	}
 }
+
